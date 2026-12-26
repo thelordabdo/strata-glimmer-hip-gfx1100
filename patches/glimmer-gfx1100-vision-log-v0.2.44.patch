@@ -1,0 +1,1937 @@
+diff --git a/engine/src/glimmer/glimmer_engine.cu b/engine/src/glimmer/glimmer_engine.cu
+index 72c7d8706..98f713edd 100644
+--- a/engine/src/glimmer/glimmer_engine.cu
++++ b/engine/src/glimmer/glimmer_engine.cu
+@@ -8155,6 +8155,11 @@ const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_
+ size_t GlimmerEngine::device_bytes(int dev) const {
+     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+ }
++size_t GlimmerEngine::free_vram_mib() const {
++    size_t free_b = 0, total_b = 0;
++    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
++    return free_b / (1024u * 1024u);
++}
+ int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
+ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+diff --git a/engine/src/glimmer/glimmer_engine.hpp b/engine/src/glimmer/glimmer_engine.hpp
+index ee3cf5dbc..fa35652dc 100644
+--- a/engine/src/glimmer/glimmer_engine.hpp
++++ b/engine/src/glimmer/glimmer_engine.hpp
+@@ -137,6 +137,8 @@ public:
+     const DFlashConfig& draft_config() const;
+     const EngineRuntimeInfo& runtime_info() const;
+     size_t device_bytes(int dev) const;
++    // Free VRAM on device 0 in MiB (0 when the backend cannot query it).
++    size_t free_vram_mib() const;
+     int batch_slots() const;
+     bool has_mmproj() const;
+     const std::string& mmproj_path() const;
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 383e6210c..2a9d00c5c 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1021,6 +1021,23 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+             const double decode_ms = stats.decode_s * 1000.0;
+             emit_done8(produced, reported_prompt_tokens, prompt_ms, decode_ms, finish,
+                        stats.drafts_accepted, stats.drafts_offered, final_cached);
++            // Per-request speed log (stderr only; --serve-stdio framing stays on
++            // stdout). GLIMMER_LOG_REQ defaults to ON; =0 disables it.
++            if (const char* log_req = std::getenv("GLIMMER_LOG_REQ");
++                !log_req || std::atoi(log_req) != 0) {
++                const int new_tokens = std::max(0, static_cast<int>(reported_prompt_tokens) - final_cached);
++                const double prefill_tps = (prompt_ms > 0.0) ? (new_tokens * 1000.0 / prompt_ms) : 0.0;
++                const double decode_tps = (decode_ms > 0.0) ? (static_cast<double>(produced) * 1000.0 / decode_ms) : 0.0;
++                const double draft_pct = (stats.drafts_offered > 0)
++                                             ? (100.0 * stats.drafts_accepted / stats.drafts_offered) : 0.0;
++                std::fprintf(stderr,
++                             "[glimmer] req: ctx=%d+%d out=%lld prefill=%.1f tok/s (%.1f ms) "
++                             "decode=%.1f tok/s (%.1f ms) draft=%d/%d (%.1f%%) vram_free=%zu MiB\n",
++                             final_cached, new_tokens, produced, prefill_tps, prompt_ms,
++                             decode_tps, decode_ms, stats.drafts_accepted, stats.drafts_offered,
++                             draft_pct, engine.free_vram_mib());
++                std::fflush(stderr);
++            }
+         } catch (const CudaError&) {
+             throw;
+         } catch (const std::exception& e) {
+diff --git a/engine/src/glimmer/glimmer_vision.cpp b/engine/src/glimmer/glimmer_vision.cpp
+index 37c7ec5c8..3a0191adc 100644
+--- a/engine/src/glimmer/glimmer_vision.cpp
++++ b/engine/src/glimmer/glimmer_vision.cpp
+@@ -1453,6 +1453,15 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         }
+     }
+     const bool use_gpu_fast = (mode != VisionGpuMode::Off);
++    // On HIP builds GLIMMER_VISION_GPU_FAST first tries the ported Stream2Slot
++    // encoder (hip_vision_encode in glimmer_vision_hip.cu); hip_fast enables the
++    // HIP linear path (hipBLAS GEMM, tiled-kernel fallback) in the normal layer
++    // loop below as the fallback when Stream2Slot declines.
++#if defined(STRATA_GLIMMER_HIP)
++    const bool hip_fast = use_gpu_fast;
++#else
++    const bool hip_fast = false;
++#endif
+     int img_w = 0, img_h = 0, img_c = 0;
+     unsigned char* raw = stbi_load_from_memory(bytes, static_cast<int>(n_bytes), &img_w, &img_h, &img_c, 3);
+     if (!raw) { err = "failed to decode image bytes"; return false; }
+@@ -1468,7 +1477,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         ~GpuEncodeScope() {
+             if (enabled) vision_cuda::end_image_encode();
+         }
+-    } gpu_scope{use_gpu_};
++    } gpu_scope{use_gpu_ || hip_fast};
+ #endif
+ 
+     const int P = impl_->patch_size;
+@@ -1697,8 +1706,12 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         }
+     }
+ 
+-    // Opt-in two-mode cuBLAS BF16 ViT path (strictly OFF by default; activated only via
++    // Opt-in BF16 ViT fast path (strictly OFF by default; activated only via
+     // GLIMMER_VISION_GPU_FAST=1 or explicit set_gpu_mode/set_gpu_options).
++    // CUDA builds run cuda_vision_encode and hard-fail on error. HIP builds run the
++    // ported Stream2Slot encoder hip_vision_encode; when it declines (VRAM/hipBLAS/
++    // mode) they log and fall through to the hip_fast layer loop below (Phase 1),
++    // which itself falls back to CPU AVX2.
+     if (use_gpu_fast) {
+         auto to_view = [](const RawTensor& t) -> vision_detail::TensorView {
+             vision_detail::TensorView v;
+@@ -1748,39 +1761,55 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+         mv.layers = lviews.data();
+ 
+         vision_detail::GpuResult gres;
++        bool fast_ok = false;
+         {
+             std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+-            if (!vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
+-                                                   trace != nullptr, impl_->gpu_state, gres, err)) {
+-                return false;
++#if defined(STRATA_GLIMMER_HIP)
++            fast_ok = vision_detail::hip_vision_encode(mv, x.data(), grid_w, grid_h, mode,
++                                                       trace != nullptr, impl_->gpu_state, gres, err);
++#else
++            fast_ok = vision_detail::cuda_vision_encode(mv, x.data(), grid_w, grid_h, mode,
++                                                        trace != nullptr, impl_->gpu_state, gres, err);
++#endif
++        }
++#if defined(STRATA_GLIMMER_HIP)
++        if (!fast_ok) {
++            std::fprintf(stderr,
++                         "[glimmer] vision_gpu (stream-2slot): unavailable (%s) -> falling back to hip_fast loop\n",
++                         err.c_str());
++        }
++#else
++        if (!fast_ok) return false;
++#endif
++        if (fast_ok) {
++            const int nx = grid_w / M;
++            const int ny = grid_h / M;
++            out.n_tokens = nx * ny;
++            out.nx = nx;
++            out.ny = ny;
++            out.proj_dim = impl_->mm2.n_out;
++            out.emb = std::move(gres.proj_out);
++            if (trace) {
++                trace->grid = max_grid;
++                trace->grid_w = grid_w;
++                trace->grid_h = grid_h;
++                trace->n_patches = n_patches;
++                trace->n_embd = H;
++                trace->n_layers = impl_->n_layers;
++                trace->mid_layer = impl_->n_layers / 2;
++                trace->final_layer = impl_->n_layers - 1;
++                trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
++                layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
++                                    trace->patch_out.data(), n_patches, H, impl_->eps);
++                trace->layer0_out = std::move(gres.layer0_out);
++                trace->mid_out = std::move(gres.mid_out);
++                trace->final_out = std::move(gres.final_out);
++                trace->merged_out = std::move(gres.merged_out);
++                trace->proj_out = out.emb;
+             }
++            return true;
+         }
+-        const int nx = grid_w / M;
+-        const int ny = grid_h / M;
+-        out.n_tokens = nx * ny;
+-        out.nx = nx;
+-        out.ny = ny;
+-        out.proj_dim = impl_->mm2.n_out;
+-        out.emb = std::move(gres.proj_out);
+-        if (trace) {
+-            trace->grid = max_grid;
+-            trace->grid_w = grid_w;
+-            trace->grid_h = grid_h;
+-            trace->n_patches = n_patches;
+-            trace->n_embd = H;
+-            trace->n_layers = impl_->n_layers;
+-            trace->mid_layer = impl_->n_layers / 2;
+-            trace->final_layer = impl_->n_layers - 1;
+-            trace->patch_out.resize(static_cast<size_t>(n_patches) * H);
+-            layer_norm_batch_mt(pool, x.data(), mv.pre_ln_w, mv.pre_ln_b,
+-                                trace->patch_out.data(), n_patches, H, impl_->eps);
+-            trace->layer0_out = std::move(gres.layer0_out);
+-            trace->mid_out = std::move(gres.mid_out);
+-            trace->final_out = std::move(gres.final_out);
+-            trace->merged_out = std::move(gres.merged_out);
+-            trace->proj_out = out.emb;
+-        }
+-        return true;
++        // HIP: Stream2Slot declined -> fall through to the normal layer loop below.
+     }
+ 
+     auto apply_rope_2d = [&](float* buf) {
+@@ -1841,7 +1870,7 @@ bool GlimmerVision::encode_image_bytes_traced(const uint8_t* bytes, size_t n_byt
+     }
+ 
+     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+-    const bool gpu_on = use_gpu_;
++    const bool gpu_on = use_gpu_ || hip_fast;
+     for (int l = 0; l < impl_->n_layers; ++l) {
+         if (ctx.check_cancel()) { err = "cancelled"; return false; }
+         const auto& lw = impl_->layers[l];
+diff --git a/engine/src/glimmer/glimmer_vision.hpp b/engine/src/glimmer/glimmer_vision.hpp
+index e91ad071e..c717d702b 100644
+--- a/engine/src/glimmer/glimmer_vision.hpp
++++ b/engine/src/glimmer/glimmer_vision.hpp
+@@ -111,6 +111,16 @@ bool cuda_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
+                         VisionGpuMode mode, bool capture_trace,
+                         CudaVisionStatePtr& state, GpuResult& out, std::string& err);
+ 
++#if defined(STRATA_GLIMMER_HIP)
++// AMD HIP port of the Stream2Slot BF16 ViT encoder (glimmer_vision_hip.cu).
++// Stream2Slot-only: Resident/Off modes decline cleanly so the caller can fall
++// back to the hip_fast layer loop. Q8_0 mmproj weights are dequantized to BF16
++// host-side during weight staging. Returns false on decline/error.
++bool hip_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
++                       int grid_w, int grid_h, VisionGpuMode mode, bool capture_trace,
++                       CudaVisionStatePtr& state, GpuResult& out, std::string& err);
++#endif
++
+ } // namespace vision_detail
+ 
+ class GlimmerVision {
+diff --git a/engine/src/glimmer/hip/glimmer_hip_engine.cu b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+index 525ef49ae..1a7b8c0e0 100644
+--- a/engine/src/glimmer/hip/glimmer_hip_engine.cu
++++ b/engine/src/glimmer/hip/glimmer_hip_engine.cu
+@@ -4658,6 +4658,11 @@ const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_
+ size_t GlimmerEngine::device_bytes(int dev) const {
+     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+ }
++size_t GlimmerEngine::free_vram_mib() const {
++    size_t free_b = 0, total_b = 0;
++    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
++    return free_b / (1024u * 1024u);
++}
+ int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
+ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+diff --git a/engine/src/glimmer/hip/glimmer_vision_hip.cu b/engine/src/glimmer/hip/glimmer_vision_hip.cu
+index ddcefa39e..511b35194 100644
+--- a/engine/src/glimmer/hip/glimmer_vision_hip.cu
++++ b/engine/src/glimmer/hip/glimmer_vision_hip.cu
+@@ -5,21 +5,37 @@
+ // with strict OOM/WDDM-budget fallback to the CPU path.
+ 
+ #include "../glimmer_vision_cuda.hpp"
++#include "../glimmer_vision.hpp"
+ #include "glimmer_hip_compat.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
++#include <functional>
++#include <limits>
+ #include <mutex>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
++#if defined(_WIN32)
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
+ 
+ namespace strata::glimmer::vision_cuda {
+ 
+-namespace {
++// Named (not anonymous) so the Stream2Slot port in namespace vision_detail can reach
++// the shared hipBLAS loader / VRAM helpers via vision_cuda::shared::*; the
++// `using namespace shared;` below keeps the vision_cuda functions unchanged.
++namespace shared {
+ 
+ std::mutex g_vis_mu;
+ std::unordered_map<const void*, uint16_t*> g_wcache;
+@@ -31,6 +47,8 @@ float* g_xd = nullptr;
+ float* g_yd = nullptr;
+ size_t g_xcap = 0;
+ size_t g_ycap = 0;
++uint16_t* g_xbf16 = nullptr;
++size_t g_xbf16cap = 0;
+ const float* g_staged_x = nullptr;
+ size_t g_staged_n = 0;
+ 
+@@ -44,13 +62,31 @@ size_t g_vcap = 0;
+ size_t g_ocap = 0;
+ 
+ #ifdef _WIN32
+-constexpr size_t kStreamReserveBytes  = 384ull << 20;
+ constexpr size_t kPersistReserveBytes = 1536ull << 20;
+ #else
+-constexpr size_t kStreamReserveBytes  = 192ull << 20;
+ constexpr size_t kPersistReserveBytes = 1024ull << 20;
+ #endif
+ 
++// Streaming-VRAM reserve guard for vision GEMM scratch. Default is unchanged
++// (384 MiB on Windows, 192 MiB elsewhere); GLIMMER_VISION_RESERVE_MIB overrides
++// it (e.g. 64/96 when STRATA_WDDM_BUDGET=0 lets hipMemGetInfo report real free
++// VRAM instead of the WDDM budget cap). Clamped to [16, 1024] MiB.
++inline size_t stream_reserve_bytes() {
++    static const size_t value = []() {
++        const char* e = std::getenv("GLIMMER_VISION_RESERVE_MIB");
++        if (e && *e) {
++            const int mib = std::atoi(e);
++            if (mib >= 16 && mib <= 1024) return static_cast<size_t>(mib) << 20;
++        }
++#ifdef _WIN32
++        return 384ull << 20;
++#else
++        return 192ull << 20;
++#endif
++    }();
++    return value;
++}
++
+ __device__ __forceinline__ float bf16_u16_to_f32(uint16_t h) {
+     return __uint_as_float(static_cast<uint32_t>(h) << 16);
+ }
+@@ -272,7 +308,344 @@ void free_scratch_locked() {
+     free_attn_scratch_locked();
+ }
+ 
+-} // namespace
++// ---- Dynamically loaded hipBLAS (DELAYLOAD spirit): hipblas.dll is loaded on
++// first use only, so the exe keeps no static BLAS import and falls back to the
++// zero-BLAS bf16_gemm_tiled kernel (then CPU AVX2) when it is absent. ----
++inline bool hipblas_enabled() {
++    static const bool v = []() {
++        const char* a = std::getenv("GLIMMER_VISION_HIP_BLAS");
++        const char* b = std::getenv("GLIMMER_VISION_GPU_FAST");
++        return (a && std::atoi(a) != 0) || (b && std::atoi(b) != 0);
++    }();
++    return v;
++}
++
++struct HipBlasDyn {
++    void* mod = nullptr;
++    void* handle = nullptr; // one persistent hipblas handle for the process lifetime
++    using CreateFn = int (*)(void**);
++    using DestroyFn = int (*)(void*);
++    using SetStreamFn = int (*)(void*, void*);
++    using GemmExFn = int (*)(void*, int, int, int, int, int, const void*, const void*, int, int,
++                            const void*, int, int, const void*, void*, int, int, int, int);
++    // hipblasGemmStridedBatchedEx (Stream2Slot attention QK^T / PV batched GEMM):
++    // (handle, transA, transB, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb,
++    //  strideB, beta, C, Ctype, ldc, strideC, batchCount, computeType, algo)
++    using GemmStridedBatchedExFn = int (*)(void*, int, int, int, int, int, const void*, const void*,
++                                           int, int, long long, const void*, int, int, long long,
++                                           const void*, void*, int, int, long long, int, int, int);
++    CreateFn create = nullptr;
++    DestroyFn destroy = nullptr;
++    SetStreamFn set_stream = nullptr;
++    GemmExFn gemm = nullptr;
++    GemmStridedBatchedExFn gemm_sb = nullptr;
++    bool tried = false;
++    bool ok = false;
++
++    void load() {
++        if (tried) return;
++        tried = true;
++#if defined(_WIN32)
++        char exe_dir[MAX_PATH] = {};
++        const DWORD n = GetModuleFileNameA(nullptr, exe_dir, MAX_PATH);
++        std::string base;
++        if (n > 0 && n < MAX_PATH) {
++            std::string p(exe_dir, n);
++            const size_t slash = p.find_last_of("\\/");
++            base = (slash == std::string::npos) ? "" : p.substr(0, slash + 1);
++        }
++        // Deterministic dependency pre-load (deepest first). hipblas.dll's own
++        // search flags only cover the exe dir / System32, so its rocm\bin
++        // dependency chain is loaded by full path in order; each step's
++        // rocm\bin deps are already resident when the next one loads.
++        // (amdhip64_7.dll + rocm_kpack.dll are already loaded by the engine.)
++        const DWORD flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++        const std::string deps[6] = {
++            base + "rocm\\bin\\origami.dll",
++            base + "rocm\\bin\\libtensilelite-host.dll",
++            base + "rocm\\bin\\libhipblaslt.dll",
++            base + "rocm\\bin\\rocblas.dll",
++            base + "rocm\\bin\\rocsolver.dll",
++            base + "rocm\\bin\\hipblas.dll",
++        };
++        bool logged_fail = false;
++        for (const auto& c : deps) {
++            if (c.empty()) continue;
++            HMODULE h = LoadLibraryExA(c.c_str(), nullptr, flags);
++            if (!h) {
++                if (!logged_fail) {
++                    logged_fail = true;
++                    std::fprintf(stderr, "[glimmer] vision hipBLAS: LoadLibraryExA(%s) failed Win32=%lu\n",
++                                 c.c_str(), static_cast<unsigned long>(GetLastError()));
++                }
++                continue;
++            }
++            if (c.find("hipblas.dll") == std::string::npos) continue; // dependency, keep loaded
++            mod = static_cast<void*>(h);
++            create = reinterpret_cast<CreateFn>(GetProcAddress(h, "hipblasCreate"));
++            destroy = reinterpret_cast<DestroyFn>(GetProcAddress(h, "hipblasDestroy"));
++            set_stream = reinterpret_cast<SetStreamFn>(GetProcAddress(h, "hipblasSetStream"));
++            gemm = reinterpret_cast<GemmExFn>(GetProcAddress(h, "hipblasGemmEx"));
++            gemm_sb = reinterpret_cast<GemmStridedBatchedExFn>(
++                GetProcAddress(h, "hipblasGemmStridedBatchedEx"));
++            if (create && destroy && gemm) { ok = true; return; }
++            FreeLibrary(h);
++            mod = nullptr;
++        }
++#else
++        void* h = dlopen("libhipblas.so", RTLD_NOW);
++        if (!h) h = dlopen("./rocm/bin/libhipblas.so", RTLD_NOW);
++        if (h) {
++            mod = h;
++            create = reinterpret_cast<CreateFn>(dlsym(h, "hipblasCreate"));
++            destroy = reinterpret_cast<DestroyFn>(dlsym(h, "hipblasDestroy"));
++            set_stream = reinterpret_cast<SetStreamFn>(dlsym(h, "hipblasSetStream"));
++            gemm = reinterpret_cast<GemmExFn>(dlsym(h, "hipblasGemmEx"));
++            gemm_sb = reinterpret_cast<GemmStridedBatchedExFn>(dlsym(h, "hipblasGemmStridedBatchedEx"));
++            ok = (create && destroy && gemm);
++        }
++#endif
++    }
++
++    // Persistent handle: created once, reused by every GEMM.
++    bool ensure_handle() {
++        if (handle) return true;
++        if (!ok) return false;
++        if (create(&handle) != 0 || !handle) return false;
++        if (set_stream) (void)set_stream(handle, nullptr); // default stream 0
++        return true;
++    }
++};
++
++HipBlasDyn& hipblas_dyn() {
++    static HipBlasDyn d;
++    return d;
++}
++
++// GPU f32 -> bf16 (RNE via __float2bfloat16) so X is never converted on the host.
++__global__ void __launch_bounds__(256) f32_to_bf16_kernel(
++    const float* __restrict__ x, uint16_t* __restrict__ out, size_t n) {
++    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    const __hip_bfloat16 b = __float2bfloat16(x[i]);
++    uint16_t u = 0;
++    __builtin_memcpy(&u, &b, sizeof(u));
++    out[i] = u;
++}
++
++// Y[T, N] (fp32, row-major) = X[T, K] (bf16) * W[N, K]^T (bf16), via
++// column-major hipblasGemmEx: C(N,T) = W_cm^T * X_cm (mirrors the CUDA
++// gemm_bf16_nt layout). HIP_R_16BF=14, HIP_R_32F=0, HIPBLAS_COMPUTE_32F=2,
++// HIPBLAS_OP_T=112, HIPBLAS_OP_N=111, HIPBLAS_GEMM_DEFAULT=160.
++bool hipblas_gemm_bf16(const uint16_t* d_w, const uint16_t* d_x, float* d_y,
++                       int T, int N, int K) {
++    HipBlasDyn& d = hipblas_dyn();
++    d.load();
++    if (!d.ok) return false;
++    if (!d.ensure_handle()) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            std::fprintf(stderr, "[glimmer] vision hipblasCreate failed\n");
++        }
++        return false;
++    }
++    const float one = 1.0f;
++    const float zero = 0.0f;
++    const int st = d.gemm(d.handle, 112, 111, N, T, K, &one, d_w, 14, K, d_x, 14, K,
++                          &zero, d_y, 0, N, 2, 160);
++    if (st != 0 || hipGetLastError() != hipSuccess) {
++        static bool logged = false;
++        if (!logged) {
++            logged = true;
++            std::fprintf(stderr, "[glimmer] vision hipblasGemmEx failed status=%d hip=%d (%dx%d, T=%d)\n",
++                         st, static_cast<int>(hipGetLastError()), N, K, T);
++            (void)hipGetLastError();
++        }
++        return false;
++    }
++    return true;
++}
++
++// ---- Q8_0 -> BF16 host dequant (Stream2Slot weight staging support) ----
++// The installed mmproj stores every matmul weight as Q8_0 while Stream2Slot's GEMMs
++// consume BF16. Phase 1's linear_batch already dequantizes host-side (parallel) before
++// its GPU GEMMs; the ported stream-2slot staging reuses the same math through the small
++// reusable pool below (no persistent host cache by design).
++
++// Q8_0 block geometry: 32 elements per block = 2-byte fp16 scale + 32 x int8 (34 B).
++inline bool q80_geometry_ok(int type, int n_in, size_t row_bytes) noexcept {
++    return type == 8 && n_in > 0 && (static_cast<uint64_t>(n_in) % 32u) == 0u &&
++           row_bytes >= (static_cast<size_t>(n_in) / 32u) * 34u;
++}
++
++// fp16 -> fp32, bit-exact (identical to the CUDA Stream2Slot staging helper).
++inline float host_f16_to_f32(uint16_t h) noexcept {
++    const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
++    const uint32_t exp  = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
++    const uint32_t mant = static_cast<uint32_t>(h) & 0x3FFu;
++    uint32_t u = 0;
++    if (exp == 0) {
++        if (mant == 0) {
++            u = sign;
++        } else {
++            uint32_t m = mant;
++            int e = -14;
++            while ((m & 0x400u) == 0) { m <<= 1; --e; }
++            m &= 0x3FFu;
++            u = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
++        }
++    } else if (exp == 31) {
++        u = sign | 0x7F800000u | (mant << 13);
++    } else {
++        u = sign | ((exp + 112u) << 23) | (mant << 13);
++    }
++    float f = 0.0f;
++    std::memcpy(&f, &u, sizeof(f));
++    return f;
++}
++
++// fp32 -> bf16 round-to-nearest-even (NaN -> canonical quiet NaN), identical to the
++// CUDA Stream2Slot staging helper and to linear_batch's f32_to_bf16_rne_host.
++inline uint16_t host_f32_to_bf16_rn(float x) noexcept {
++    uint32_t u = 0;
++    std::memcpy(&u, &x, sizeof(u));
++    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
++        return static_cast<uint16_t>((u >> 16) | 0x0040u);
++    }
++    const uint32_t lsb = (u >> 16) & 1u;
++    return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
++}
++
++// Tiny reusable work-stealing pool for weight dequant; the calling thread participates
++// as worker 0. Threads are created once (capped at 16) and idle on a condition variable
++// between encodes.
++class DequantPool {
++public:
++    explicit DequantPool(int n_threads)
++        : n_threads_(n_threads < 1 ? 1 : (n_threads > 16 ? 16 : n_threads)) {
++        if (n_threads_ > 1) {
++            workers_.reserve(static_cast<size_t>(n_threads_) - 1);
++            for (int w = 1; w < n_threads_; ++w) {
++                workers_.emplace_back([this] { worker_loop(); });
++            }
++        }
++    }
++    ~DequantPool() {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            stop_ = true;
++            ++gen_;
++        }
++        cv_start_.notify_all();
++        for (auto& th : workers_) {
++            if (th.joinable()) th.join();
++        }
++    }
++    DequantPool(const DequantPool&) = delete;
++    DequantPool& operator=(const DequantPool&) = delete;
++
++    int num_threads() const noexcept { return n_threads_; }
++
++    // Runs fn(task) for task in [0, n_tasks); blocks until every task is done.
++    template <typename Fn>
++    void run(int n_tasks, const Fn& fn) {
++        if (n_tasks <= 0) return;
++        if (n_threads_ <= 1 || n_tasks == 1) {
++            for (int t = 0; t < n_tasks; ++t) fn(t);
++            return;
++        }
++        std::function<void(int)> task;
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            task_ = std::function<void(int)>(fn);
++            task = task_;
++            cur_total_ = n_tasks;
++            next_task_.store(0, std::memory_order_relaxed);
++            active_workers_ = n_threads_ - 1;
++            ++gen_;
++        }
++        cv_start_.notify_all();
++        for (;;) {  // caller participates as worker 0
++            const int tid = next_task_.fetch_add(1, std::memory_order_relaxed);
++            if (tid >= cur_total_) break;
++            task(tid);
++        }
++        std::unique_lock<std::mutex> lk(mu_);
++        cv_done_.wait(lk, [this] { return active_workers_ == 0; });
++    }
++
++private:
++    void worker_loop() {
++        unsigned seen = 0;
++        for (;;) {
++            std::function<void(int)> task;
++            {
++                std::unique_lock<std::mutex> lk(mu_);
++                cv_start_.wait(lk, [this, &seen] { return stop_ || gen_ != seen; });
++                if (stop_) return;
++                seen = gen_;
++                task = task_;
++            }
++            for (;;) {
++                const int tid = next_task_.fetch_add(1, std::memory_order_relaxed);
++                if (tid >= cur_total_) break;
++                task(tid);
++            }
++            {
++                std::lock_guard<std::mutex> lk(mu_);
++                if (--active_workers_ == 0) cv_done_.notify_one();
++            }
++        }
++    }
++
++    int n_threads_ = 1;
++    std::vector<std::thread> workers_;
++    std::mutex mu_;
++    std::condition_variable cv_start_;
++    std::condition_variable cv_done_;
++    bool stop_ = false;
++    unsigned gen_ = 0;
++    std::atomic<int> next_task_{0};
++    int active_workers_ = 0;
++    int cur_total_ = 0;
++    std::function<void(int)> task_;
++};
++
++inline DequantPool& dequant_pool() {
++    static DequantPool pool(static_cast<int>(std::thread::hardware_concurrency()));
++    return pool;
++}
++
++// Dequantize one Q8_0 weight matrix (n_out rows x n_in cols, row stride src_row_bytes)
++// into contiguous BF16 (n_out * n_in), parallel across rows. Returns false on bad
++// geometry so the caller can decline cleanly.
++inline bool dequant_q80_to_bf16(const uint8_t* src, size_t src_row_bytes, int n_in, int n_out,
++                                uint16_t* dst_bf16) {
++    if (!src || !dst_bf16 || n_in <= 0 || n_out <= 0) return false;
++    if (!q80_geometry_ok(8, n_in, src_row_bytes)) return false;
++    const int blocks = n_in / 32;
++    dequant_pool().run(n_out, [&](int row) {
++        const uint8_t* srow = src + static_cast<size_t>(row) * src_row_bytes;
++        uint16_t* drow = dst_bf16 + static_cast<size_t>(row) * static_cast<size_t>(n_in);
++        for (int b = 0; b < blocks; ++b) {
++            const uint8_t* blk = srow + static_cast<size_t>(b) * 34u;
++            uint16_t d_u16 = 0;
++            std::memcpy(&d_u16, blk, sizeof(d_u16));
++            const float d = host_f16_to_f32(d_u16);
++            const int8_t* q = reinterpret_cast<const int8_t*>(blk + 2);
++            uint16_t* out = drow + static_cast<size_t>(b) * 32u;
++            for (int j = 0; j < 32; ++j) {
++                out[j] = host_f32_to_bf16_rn(d * static_cast<float>(q[j]));
++            }
++        }
++    });
++    return true;
++}
++
++} // namespace shared
++
++using namespace shared;
+ 
+ bool has_cached_weight(const void* cache_key) {
+     if (!cache_key) return false;
+@@ -313,9 +686,9 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+         if (!d_w) {
+             // Low-VRAM streaming mode: single reusable BF16 weight buffer (~28 MiB max), freed after encode.
+             g_used_streaming = true;
+-            if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
++            if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, stream_reserve_bytes())) {
+                 free_attn_scratch_locked();
+-                if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, kStreamReserveBytes)) {
++                if (!grow_u16_buf(g_w_stream, g_w_stream_cap, wn, stream_reserve_bytes())) {
+                     return false;
+                 }
+             }
+@@ -327,13 +700,56 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+         }
+     }
+ 
++    // hipBLAS path (GLIMMER_VISION_HIP_BLAS=1 or GLIMMER_VISION_GPU_FAST=1):
++    // BF16 X + cached BF16 W -> FP32 Y, chunked to a 64 MiB X+Y workspace.
++    // Any load/GEMM failure falls through to the zero-BLAS tiled kernel below.
++    if (hipblas_enabled()) {
++        const size_t row_bytes = static_cast<size_t>(n_in) * 2u + static_cast<size_t>(n_out) * 4u;
++        int blas_chunk = (row_bytes > 0) ? static_cast<int>((64ull << 20) / row_bytes) : T;
++        blas_chunk = std::clamp(blas_chunk, 1, T);
++        bool blas_ok = true;
++        for (int t0 = 0; t0 < T; t0 += blas_chunk) {
++            const int cur_t = std::min(blas_chunk, T - t0);
++            const size_t xn = static_cast<size_t>(cur_t) * static_cast<size_t>(n_in);
++            const size_t yn = static_cast<size_t>(cur_t) * static_cast<size_t>(n_out);
++            const float* x_src = x_host + static_cast<size_t>(t0) * static_cast<size_t>(n_in);
++            if (!grow_f32_buf(g_xd, g_xcap, xn, stream_reserve_bytes()) ||
++                !grow_u16_buf(g_xbf16, g_xbf16cap, xn, stream_reserve_bytes()) ||
++                !grow_f32_buf(g_yd, g_ycap, yn, stream_reserve_bytes()) ||
++                hipMemcpy(g_xd, x_src, xn * sizeof(float), hipMemcpyHostToDevice) != hipSuccess) {
++                (void)hipGetLastError();
++                blas_ok = false;
++                break;
++            }
++            hipLaunchKernelGGL(f32_to_bf16_kernel,
++                               dim3(static_cast<unsigned>((xn + 255) / 256)), dim3(256), 0, 0,
++                               g_xd, g_xbf16, xn);
++            if (hipGetLastError() != hipSuccess ||
++                !hipblas_gemm_bf16(d_w, g_xbf16, g_yd, cur_t, n_out, n_in) ||
++                hipMemcpy(y_host + static_cast<size_t>(t0) * static_cast<size_t>(n_out),
++                           g_yd, yn * sizeof(float), hipMemcpyDeviceToHost) != hipSuccess) {
++                (void)hipGetLastError();
++                blas_ok = false;
++                break;
++            }
++        }
++        if (blas_ok) {
++            static bool logged = false;
++            if (!logged) {
++                logged = true;
++                std::fprintf(stderr, "[glimmer] vision hipBLAS GEMM ok (%dx%d, T=%d)\n", n_out, n_in, T);
++            }
++            return true;
++        }
++    }
++
+     // Choose T_chunk so X + Y staging fits safely within available VRAM/WDDM headroom.
+     int t_chunk = T;
+     const size_t full_xy_bytes = static_cast<size_t>(T) * static_cast<size_t>(n_in + n_out) * sizeof(float);
+     const size_t cur_xy_bytes = (g_xcap + g_ycap) * sizeof(float);
+     const size_t free_b = query_free_vram();
+-    const size_t avail_for_xy = (free_b + cur_xy_bytes > kStreamReserveBytes)
+-                                    ? (free_b + cur_xy_bytes - kStreamReserveBytes)
++    const size_t avail_for_xy = (free_b + cur_xy_bytes > stream_reserve_bytes())
++                                    ? (free_b + cur_xy_bytes - stream_reserve_bytes())
+                                     : 0u;
+     if (full_xy_bytes > avail_for_xy || (g_used_streaming && full_xy_bytes > (96ull << 20))) {
+         const size_t target_bytes = std::min(avail_for_xy, static_cast<size_t>(64ull << 20));
+@@ -351,9 +767,9 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
+     if (xn_chunk > g_xcap) {
+         g_staged_x = nullptr;
+         g_staged_n = 0;
+-        if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, kStreamReserveBytes)) return false;
++        if (!grow_f32_buf(g_xd, g_xcap, xn_chunk, stream_reserve_bytes())) return false;
+     }
+-    if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, kStreamReserveBytes)) return false;
++    if (!grow_f32_buf(g_yd, g_ycap, yn_chunk, stream_reserve_bytes())) return false;
+ 
+     for (int t0 = 0; t0 < T; t0 += t_chunk) {
+         const int cur_t = std::min(t_chunk, T - t0);
+@@ -405,8 +821,8 @@ bool attention_heads(const float* q_host, const float* k_host,
+     const size_t full_bytes = 4u * full_n * sizeof(float);
+     const size_t cur_bytes = (g_qcap + g_kcap + g_vcap + g_ocap) * sizeof(float);
+     const size_t free_b = query_free_vram();
+-    const size_t avail = (free_b + cur_bytes > kStreamReserveBytes)
+-                             ? (free_b + cur_bytes - kStreamReserveBytes)
++    const size_t avail = (free_b + cur_bytes > stream_reserve_bytes())
++                             ? (free_b + cur_bytes - stream_reserve_bytes())
+                              : 0u;
+ 
+     int heads_chunk = n_head;
+@@ -416,8 +832,8 @@ bool attention_heads(const float* q_host, const float* k_host,
+         if (avail_retry < per_head_bytes) {
+             free_gemm_scratch_locked();
+             const size_t free2 = query_free_vram();
+-            avail_retry = (free2 + cur_bytes > kStreamReserveBytes)
+-                              ? (free2 + cur_bytes - kStreamReserveBytes)
++            avail_retry = (free2 + cur_bytes > stream_reserve_bytes())
++                              ? (free2 + cur_bytes - stream_reserve_bytes())
+                               : 0u;
+         }
+         if (avail_retry < per_head_bytes) return false;
+@@ -429,10 +845,10 @@ bool attention_heads(const float* q_host, const float* k_host,
+     constexpr int kPerBlock = kThreads / LQ;
+ 
+     if (heads_chunk == n_head) {
+-        if (!grow_f32_buf(g_qd, g_qcap, full_n, kStreamReserveBytes) ||
+-            !grow_f32_buf(g_kd, g_kcap, full_n, kStreamReserveBytes) ||
+-            !grow_f32_buf(g_vd, g_vcap, full_n, kStreamReserveBytes) ||
+-            !grow_f32_buf(g_od, g_ocap, full_n, kStreamReserveBytes)) {
++        if (!grow_f32_buf(g_qd, g_qcap, full_n, stream_reserve_bytes()) ||
++            !grow_f32_buf(g_kd, g_kcap, full_n, stream_reserve_bytes()) ||
++            !grow_f32_buf(g_vd, g_vcap, full_n, stream_reserve_bytes()) ||
++            !grow_f32_buf(g_od, g_ocap, full_n, stream_reserve_bytes())) {
+             return false;
+         }
+         if (hipMemcpy(g_qd, q_host, full_n * sizeof(float), hipMemcpyHostToDevice) != hipSuccess ||
+@@ -455,10 +871,10 @@ bool attention_heads(const float* q_host, const float* k_host,
+     g_used_streaming = true;
+     const size_t chunk_h = static_cast<size_t>(heads_chunk) * static_cast<size_t>(D);
+     const size_t chunk_n = static_cast<size_t>(P) * chunk_h;
+-    if (!grow_f32_buf(g_qd, g_qcap, chunk_n, kStreamReserveBytes) ||
+-        !grow_f32_buf(g_kd, g_kcap, chunk_n, kStreamReserveBytes) ||
+-        !grow_f32_buf(g_vd, g_vcap, chunk_n, kStreamReserveBytes) ||
+-        !grow_f32_buf(g_od, g_ocap, chunk_n, kStreamReserveBytes)) {
++    if (!grow_f32_buf(g_qd, g_qcap, chunk_n, stream_reserve_bytes()) ||
++        !grow_f32_buf(g_kd, g_kcap, chunk_n, stream_reserve_bytes()) ||
++        !grow_f32_buf(g_vd, g_vcap, chunk_n, stream_reserve_bytes()) ||
++        !grow_f32_buf(g_od, g_ocap, chunk_n, stream_reserve_bytes())) {
+         return false;
+     }
+     std::vector<float> hq(chunk_n), hk(chunk_n), hv(chunk_n), ho(chunk_n);
+@@ -518,3 +934,1114 @@ void clear_cache() {
+ }
+ 
+ } // namespace strata::glimmer::vision_cuda
++
++// ============================================================================
++// Stream2Slot BF16 ViT encoder for AMD HIP (ported from glimmer_vision_cuda.cu).
++// GLIMMER_VISION_GPU_FAST=1 -> hip_vision_encode() runs the whole tower on GPU
++// (hipBLAS GEMMs through the ordered-preload dynamic loader + portable kernels)
++// with 2-slot double-buffered weight streaming: ~148 MiB transient VRAM,
++// 0.0 MiB persistent. The installed mmproj stores every matmul weight as Q8_0,
++// so weight staging dequantizes Q8_0 -> BF16 host-side (parallel, through
++// vision_cuda::shared::dequant_q80_to_bf16) -- the same math Phase 1's
++// linear_batch already performs before its GPU GEMMs. Resident mode is declined
++// (full-tower upload does not fit at high ctx). Returns false on any decline or
++// error so the caller falls back to the hip_fast layer loop (Phase 1), which in
++// turn falls back to CPU AVX2.
++// ============================================================================
++namespace strata::glimmer::vision_detail {
++
++namespace {
++
++inline std::string hip_err_str(const char* what, cudaError_t e) {
++    return std::string("glimmer_vision_hip: ") + what + ": " + cudaGetErrorString(e);
++}
++
++inline std::string blas_err_str(const char* what, int st) {
++    return std::string("glimmer_vision_hip: ") + what + ": hipBLAS status " + std::to_string(st);
++}
++
++template <typename T>
++struct DeviceBuf {
++    T* ptr = nullptr;
++    size_t count = 0;
++
++    DeviceBuf() = default;
++    ~DeviceBuf() { reset(); }
++    DeviceBuf(const DeviceBuf&) = delete;
++    DeviceBuf& operator=(const DeviceBuf&) = delete;
++    DeviceBuf(DeviceBuf&& o) noexcept : ptr(o.ptr), count(o.count) {
++        o.ptr = nullptr;
++        o.count = 0;
++    }
++    DeviceBuf& operator=(DeviceBuf&& o) noexcept {
++        if (this != &o) {
++            reset();
++            ptr = o.ptr;
++            count = o.count;
++            o.ptr = nullptr;
++            o.count = 0;
++        }
++        return *this;
++    }
++    void reset() noexcept {
++        if (ptr) {
++            (void)cudaFree(ptr);
++            ptr = nullptr;
++            count = 0;
++        }
++    }
++    bool alloc(size_t n, const char* label, std::string& err) {
++        reset();
++        if (n == 0) return true;
++        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
++            err = std::string("glimmer_vision_hip: byte size overflow for ") + label;
++            return false;
++        }
++        const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&ptr), n * sizeof(T));
++        if (e != cudaSuccess) {
++            err = hip_err_str(label, e);
++            return false;
++        }
++        count = n;
++        return true;
++    }
++};
++
++template <typename T>
++struct PinnedBuf {
++    T* ptr = nullptr;
++    size_t count = 0;
++
++    PinnedBuf() = default;
++    ~PinnedBuf() { reset(); }
++    PinnedBuf(const PinnedBuf&) = delete;
++    PinnedBuf& operator=(const PinnedBuf&) = delete;
++
++    void reset() noexcept {
++        if (ptr) {
++            (void)cudaFreeHost(ptr);
++            ptr = nullptr;
++            count = 0;
++        }
++    }
++    bool alloc(size_t n, const char* label, std::string& err) {
++        reset();
++        if (n == 0) return true;
++        if (n > std::numeric_limits<size_t>::max() / sizeof(T)) {
++            err = std::string("glimmer_vision_hip: pinned byte size overflow for ") + label;
++            return false;
++        }
++        const cudaError_t e = cudaHostAlloc(reinterpret_cast<void**>(&ptr), n * sizeof(T), cudaHostAllocDefault);
++        if (e != cudaSuccess) {
++            err = hip_err_str(label, e);
++            return false;
++        }
++        count = n;
++        return true;
++    }
++};
++
++struct CudaStream {
++    cudaStream_t s = nullptr;
++    CudaStream() = default;
++    ~CudaStream() {
++        if (s) (void)cudaStreamDestroy(s);
++    }
++    CudaStream(const CudaStream&) = delete;
++    CudaStream& operator=(const CudaStream&) = delete;
++    bool create(const char* label, std::string& err) {
++        const cudaError_t e = cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
++        if (e != cudaSuccess) {
++            err = hip_err_str(label, e);
++            return false;
++        }
++        return true;
++    }
++};
++
++struct CudaEvent {
++    cudaEvent_t ev = nullptr;
++    CudaEvent() = default;
++    ~CudaEvent() {
++        if (ev) (void)cudaEventDestroy(ev);
++    }
++    CudaEvent(const CudaEvent&) = delete;
++    CudaEvent& operator=(const CudaEvent&) = delete;
++    bool create(const char* label, std::string& err) {
++        const cudaError_t e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
++        if (e != cudaSuccess) {
++            err = hip_err_str(label, e);
++            return false;
++        }
++        return true;
++    }
++};
++
++// Pins the persistent hipBLAS handle to this encode's compute stream and restores
++// it to the default stream (nullptr) on destruction. Declared AFTER the streams and
++// BEFORE the buffers; StreamSyncGuard is declared last so destruction runs strictly:
++// sync(compute_s, copy_stream) -> free buffers/events -> restore handle stream ->
++// destroy streams.
++struct BlasStreamGuard {
++    vision_cuda::shared::HipBlasDyn& dyn;
++    BlasStreamGuard(vision_cuda::shared::HipBlasDyn& d, cudaStream_t stream) : dyn(d) {
++        if (dyn.set_stream) (void)dyn.set_stream(dyn.handle, stream);
++    }
++    ~BlasStreamGuard() {
++        if (dyn.set_stream) (void)dyn.set_stream(dyn.handle, nullptr);
++    }
++    BlasStreamGuard(const BlasStreamGuard&) = delete;
++    BlasStreamGuard& operator=(const BlasStreamGuard&) = delete;
++};
++
++__device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
++    return __uint_as_float(static_cast<uint32_t>(b) << 16);
++}
++
++// RNE f32 -> bf16 via the hardware converter (matches the CUDA bit-manipulation
++// version, including the canonical NaN payload); avoids any __float_as_uint dependency.
++__device__ __forceinline__ uint16_t dev_f32_to_bf16_rn(float x) {
++    const __hip_bfloat16 b = __float2bfloat16(x);
++    uint16_t u = 0;
++    __builtin_memcpy(&u, &b, sizeof(u));
++    return u;
++}
++
++__device__ __forceinline__ float dev_gelu_f32(float x) {
++    return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
++}
++
++// Stage one weight matrix as BF16. Accepted source types: 30 (BF16, memcpy),
++// 8 (Q8_0, parallel host dequant), 0 (F32), 1 (F16).
++bool stage_tensor_bf16(const TensorView& t, uint16_t* dst, const char* label, std::string& err) {
++    if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
++        err = std::string("glimmer_vision_hip: invalid tensor view for ") + label;
++        return false;
++    }
++    const size_t elems = static_cast<size_t>(t.n_in) * static_cast<size_t>(t.n_out);
++    if (t.type == 30) {
++        std::memcpy(dst, t.data, elems * sizeof(uint16_t));
++        return true;
++    }
++    if (t.type == 8) {
++        if (!vision_cuda::shared::q80_geometry_ok(t.type, t.n_in, t.row_bytes)) {
++            err = std::string("glimmer_vision_hip: bad Q8_0 geometry for ") + label;
++            return false;
++        }
++        if (!vision_cuda::shared::dequant_q80_to_bf16(t.data, t.row_bytes, t.n_in, t.n_out, dst)) {
++            err = std::string("glimmer_vision_hip: Q8_0 dequant failed for ") + label;
++            return false;
++        }
++        return true;
++    }
++    if (t.type == 0) {
++        const float* src = reinterpret_cast<const float*>(t.data);
++        for (size_t i = 0; i < elems; ++i) {
++            dst[i] = vision_cuda::shared::host_f32_to_bf16_rn(src[i]);
++        }
++        return true;
++    }
++    if (t.type == 1) {
++        const uint16_t* src = reinterpret_cast<const uint16_t*>(t.data);
++        for (size_t i = 0; i < elems; ++i) {
++            dst[i] = vision_cuda::shared::host_f32_to_bf16_rn(vision_cuda::shared::host_f16_to_f32(src[i]));
++        }
++        return true;
++    }
++    err = std::string("glimmer_vision_hip: stream-2slot requires BF16/F16/F32/Q8_0 matmul weights for ") +
++          label + " (got tensor type " + std::to_string(t.type) + ")";
++    return false;
++}
++
++bool validate_weight_type(const TensorView& t, const char* label, std::string& err) {
++    if (!t.data || t.n_in <= 0 || t.n_out <= 0) {
++        err = std::string("glimmer_vision_hip: invalid weight tensor for ") + label;
++        return false;
++    }
++    if (t.type != 30 && t.type != 0 && t.type != 1 &&
++        !(t.type == 8 && vision_cuda::shared::q80_geometry_ok(t.type, t.n_in, t.row_bytes))) {
++        err = std::string("glimmer_vision_hip: stream-2slot requires BF16/F16/F32/Q8_0 matmul weights for ") +
++              label + " (got tensor type " + std::to_string(t.type) + ")";
++        return false;
++    }
++    return true;
++}
++
++struct LayerOffsets {
++    size_t q = 0;
++    size_t k = 0;
++    size_t v = 0;
++    size_t out = 0;
++    size_t up = 0;
++    size_t down = 0;
++    size_t total_elems = 0;
++};
++
++LayerOffsets compute_layer_offsets(int H, int I) noexcept {
++    LayerOffsets o;
++    const size_t hh = static_cast<size_t>(H) * static_cast<size_t>(H);
++    const size_t ih = static_cast<size_t>(I) * static_cast<size_t>(H);
++    o.q = 0;
++    o.k = o.q + hh;
++    o.v = o.k + hh;
++    o.out = o.v + hh;
++    o.up = o.out + hh;
++    o.down = o.up + ih;
++    o.total_elems = o.down + ih;
++    return o;
++}
++
++bool stage_layer_bf16(const LayerView& lv, const LayerOffsets& off, uint16_t* dst, std::string& err) {
++    return stage_tensor_bf16(lv.q_w, dst + off.q, "attn_q.weight", err) &&
++           stage_tensor_bf16(lv.k_w, dst + off.k, "attn_k.weight", err) &&
++           stage_tensor_bf16(lv.v_w, dst + off.v, "attn_v.weight", err) &&
++           stage_tensor_bf16(lv.out_w, dst + off.out, "attn_out.weight", err) &&
++           stage_tensor_bf16(lv.ffn_up_w, dst + off.up, "ffn_up.weight", err) &&
++           stage_tensor_bf16(lv.ffn_down_w, dst + off.down, "ffn_down.weight", err);
++}
++
++// Each block handles one token row (t = blockIdx.x) with 256 threads.
++__global__ void k_layer_norm_f32(const float* __restrict__ x,
++                                 const float* __restrict__ w,
++                                 const float* __restrict__ b,
++                                 uint16_t* __restrict__ out_bf16,
++                                 float* __restrict__ out_f32,
++                                 int H, float eps) {
++    const int t = static_cast<int>(blockIdx.x);
++    const float* xr = x + static_cast<size_t>(t) * static_cast<size_t>(H);
++    __shared__ double s_red[256];
++
++    double sum = 0.0;
++    for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
++        sum += static_cast<double>(xr[i]);
++    }
++    s_red[threadIdx.x] = sum;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < static_cast<unsigned>(stride)) {
++            s_red[threadIdx.x] += s_red[threadIdx.x + stride];
++        }
++        __syncthreads();
++    }
++    const double mean = s_red[0] / static_cast<double>(H);
++    __syncthreads();
++
++    double var = 0.0;
++    for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
++        const double d = static_cast<double>(xr[i]) - mean;
++        var += d * d;
++    }
++    s_red[threadIdx.x] = var;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < static_cast<unsigned>(stride)) {
++            s_red[threadIdx.x] += s_red[threadIdx.x + stride];
++        }
++        __syncthreads();
++    }
++    const float inv = 1.0f / sqrtf(static_cast<float>(s_red[0] / static_cast<double>(H)) + eps);
++    const float mean_f = static_cast<float>(mean);
++
++    uint16_t* ybf = out_bf16 ? (out_bf16 + static_cast<size_t>(t) * static_cast<size_t>(H)) : nullptr;
++    float* yf = out_f32 ? (out_f32 + static_cast<size_t>(t) * static_cast<size_t>(H)) : nullptr;
++    for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
++        const float val = (xr[i] - mean_f) * inv * w[i] + (b ? b[i] : 0.0f);
++        if (ybf) ybf[i] = dev_f32_to_bf16_rn(val);
++        if (yf) yf[i] = val;
++    }
++}
++
++// Weight-less in-place RMSNorm for perception_emb_norm (matches CPU rms_norm_inplace_no_weight).
++__global__ void k_rms_norm_no_weight_f32(float* __restrict__ x, int H, float eps) {
++    const int t = static_cast<int>(blockIdx.x);
++    float* row = x + static_cast<size_t>(t) * static_cast<size_t>(H);
++    __shared__ double s_red[256];
++
++    double sum_sq = 0.0;
++    for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
++        const double v = static_cast<double>(row[i]);
++        sum_sq += v * v;
++    }
++    s_red[threadIdx.x] = sum_sq;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < static_cast<unsigned>(stride)) {
++            s_red[threadIdx.x] += s_red[threadIdx.x + stride];
++        }
++        __syncthreads();
++    }
++    const float inv = 1.0f / sqrtf(static_cast<float>(s_red[0] / static_cast<double>(H)) + eps);
++    for (int i = static_cast<int>(threadIdx.x); i < H; i += 256) {
++        row[i] *= inv;
++    }
++}
++
++// Fuses bias add + 2D RoPE + [T, n_head, D] -> [n_head, T, D] transpose.
++__global__ void k_bias_rope2d_transpose_bf16(const uint16_t* __restrict__ in,
++                                             const float* __restrict__ bias,
++                                             uint16_t* __restrict__ out,
++                                             int T, int grid_w, int n_head, int head_dim) {
++    const int half_d = head_dim >> 1;
++    const int qtr_d = half_d >> 1;
++    const int H = n_head * head_dim;
++    const size_t total_pairs = static_cast<size_t>(T) * static_cast<size_t>(n_head) *
++                               static_cast<size_t>(qtr_d);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total_pairs) return;
++
++    const int i = static_cast<int>(idx % static_cast<size_t>(qtr_d));
++    const size_t th = idx / static_cast<size_t>(qtr_d);
++    const int hd = static_cast<int>(th % static_cast<size_t>(n_head));
++    const int t = static_cast<int>(th / static_cast<size_t>(n_head));
++
++    const float pos_w = static_cast<float>((t % grid_w) + 1);
++    const float pos_h = static_cast<float>((t / grid_w) + 1);
++    const float freq = powf(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
++
++    const size_t src_base = static_cast<size_t>(t) * static_cast<size_t>(H) +
++                            static_cast<size_t>(hd) * static_cast<size_t>(head_dim);
++    const size_t dst_base = (static_cast<size_t>(hd) * static_cast<size_t>(T) +
++                             static_cast<size_t>(t)) * static_cast<size_t>(head_dim);
++    const int b_base = hd * head_dim;
++
++    const float aw = pos_w * freq;
++    const float cw = cosf(aw);
++    const float sw = sinf(aw);
++    const float x0 = dev_bf16_to_f32(in[src_base + 2 * i]) + (bias ? bias[b_base + 2 * i] : 0.0f);
++    const float x1 = dev_bf16_to_f32(in[src_base + 2 * i + 1]) + (bias ? bias[b_base + 2 * i + 1] : 0.0f);
++    out[dst_base + 2 * i]     = dev_f32_to_bf16_rn(x0 * cw - x1 * sw);
++    out[dst_base + 2 * i + 1] = dev_f32_to_bf16_rn(x0 * sw + x1 * cw);
++
++    const float ah = pos_h * freq;
++    const float ch = cosf(ah);
++    const float sh = sinf(ah);
++    const int hi0 = half_d + 2 * i;
++    const int hi1 = hi0 + 1;
++    const float y0 = dev_bf16_to_f32(in[src_base + hi0]) + (bias ? bias[b_base + hi0] : 0.0f);
++    const float y1 = dev_bf16_to_f32(in[src_base + hi1]) + (bias ? bias[b_base + hi1] : 0.0f);
++    out[dst_base + hi0] = dev_f32_to_bf16_rn(y0 * ch - y1 * sh);
++    out[dst_base + hi1] = dev_f32_to_bf16_rn(y0 * sh + y1 * ch);
++}
++
++// Fuses bias add + [T, n_head, D] -> [n_head, T, D] transpose (for V).
++__global__ void k_bias_transpose_bf16(const uint16_t* __restrict__ in,
++                                      const float* __restrict__ bias,
++                                      uint16_t* __restrict__ out,
++                                      int T, int n_head, int head_dim) {
++    const int H = n_head * head_dim;
++    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(H);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++
++    const int col = static_cast<int>(idx % static_cast<size_t>(H));
++    const int t = static_cast<int>(idx / static_cast<size_t>(H));
++    const int hd = col / head_dim;
++    const int d = col % head_dim;
++    const float val = dev_bf16_to_f32(in[idx]) + (bias ? bias[col] : 0.0f);
++    const size_t dst = (static_cast<size_t>(hd) * static_cast<size_t>(T) +
++                        static_cast<size_t>(t)) * static_cast<size_t>(head_dim) +
++                       static_cast<size_t>(d);
++    out[dst] = dev_f32_to_bf16_rn(val);
++}
++
++// Row-wise softmax over scores [n_head * qt, T] FP32 -> probabilities BF16.
++__global__ void k_softmax_f32_to_bf16(const float* __restrict__ scores,
++                                      uint16_t* __restrict__ probs,
++                                      int T) {
++    const size_t row = static_cast<size_t>(blockIdx.x);
++    const float* sr = scores + row * static_cast<size_t>(T);
++    uint16_t* pr = probs + row * static_cast<size_t>(T);
++    __shared__ float s_red[256];
++
++    float mx = -INFINITY;
++    for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
++        const float val = sr[s];
++        if (val > mx) mx = val;
++    }
++    s_red[threadIdx.x] = mx;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < static_cast<unsigned>(stride)) {
++            if (s_red[threadIdx.x + stride] > s_red[threadIdx.x]) {
++                s_red[threadIdx.x] = s_red[threadIdx.x + stride];
++            }
++        }
++        __syncthreads();
++    }
++    mx = s_red[0];
++    __syncthreads();
++
++    float sum = 0.0f;
++    for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
++        sum += expf(sr[s] - mx);
++    }
++    s_red[threadIdx.x] = sum;
++    __syncthreads();
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (threadIdx.x < static_cast<unsigned>(stride)) {
++            s_red[threadIdx.x] += s_red[threadIdx.x + stride];
++        }
++        __syncthreads();
++    }
++    const float inv = (s_red[0] > 0.0f) ? (1.0f / s_red[0]) : 0.0f;
++    for (int s = static_cast<int>(threadIdx.x); s < T; s += 256) {
++        pr[s] = dev_f32_to_bf16_rn(expf(sr[s] - mx) * inv);
++    }
++}
++
++__global__ void k_transpose_bh_to_th_bf16(const uint16_t* __restrict__ in,
++                                          uint16_t* __restrict__ out,
++                                          int T, int n_head, int head_dim) {
++    const int H = n_head * head_dim;
++    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(H);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++
++    const int col = static_cast<int>(idx % static_cast<size_t>(H));
++    const int t = static_cast<int>(idx / static_cast<size_t>(H));
++    const int hd = col / head_dim;
++    const int d = col % head_dim;
++    const size_t src = (static_cast<size_t>(hd) * static_cast<size_t>(T) +
++                        static_cast<size_t>(t)) * static_cast<size_t>(head_dim) +
++                       static_cast<size_t>(d);
++    out[idx] = in[src];
++}
++
++__global__ void k_add_bias_residual_f32(float* __restrict__ x,
++                                        const uint16_t* __restrict__ branch_bf16,
++                                        const float* __restrict__ bias,
++                                        int T, int H) {
++    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(H);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++    const int col = static_cast<int>(idx % static_cast<size_t>(H));
++    x[idx] += dev_bf16_to_f32(branch_bf16[idx]) + (bias ? bias[col] : 0.0f);
++}
++
++__global__ void k_add_bias_gelu_bf16(uint16_t* __restrict__ buf,
++                                     const float* __restrict__ bias,
++                                     int T, int N) {
++    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(N);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++    const int col = static_cast<int>(idx % static_cast<size_t>(N));
++    const float val = dev_bf16_to_f32(buf[idx]) + (bias ? bias[col] : 0.0f);
++    buf[idx] = dev_f32_to_bf16_rn(dev_gelu_f32(val));
++}
++
++__global__ void k_gelu_bf16(uint16_t* __restrict__ buf, size_t total) {
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++    buf[idx] = dev_f32_to_bf16_rn(dev_gelu_f32(dev_bf16_to_f32(buf[idx])));
++}
++
++// 2x2 (MxM) pixel-shuffle downsample: channel-outer out[c*(M*M)+s]
++__global__ void k_pixel_shuffle_f32_to_bf16(const float* __restrict__ x,
++                                            uint16_t* __restrict__ out_bf16,
++                                            float* __restrict__ out_f32,
++                                            int grid_w, int grid_h, int H, int M) {
++    const int nx = grid_w / M;
++    const int ny = grid_h / M;
++    const int mm = M * M;
++    const int merged_dim = mm * H;
++    const size_t total = static_cast<size_t>(nx) * static_cast<size_t>(ny) *
++                         static_cast<size_t>(merged_dim);
++    const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
++                       static_cast<size_t>(threadIdx.x);
++    if (idx >= total) return;
++
++    const int dst_col = static_cast<int>(idx % static_cast<size_t>(merged_dim));
++    const int tok = static_cast<int>(idx / static_cast<size_t>(merged_dim));
++    const int mx = tok % nx;
++    const int my = tok / nx;
++    const int c = dst_col / mm;
++    const int s = dst_col % mm;
++    const int dy = s / M;
++    const int dx = s % M;
++    const size_t src = (static_cast<size_t>(my * M + dy) * static_cast<size_t>(grid_w) +
++                        static_cast<size_t>(mx * M + dx)) * static_cast<size_t>(H) +
++                       static_cast<size_t>(c);
++    const float val = x[src];
++    out_bf16[idx] = dev_f32_to_bf16_rn(val);
++    if (out_f32) out_f32[idx] = val;
++}
++
++inline unsigned grid_for(size_t n, int block = 256) {
++    return static_cast<unsigned>((n + static_cast<size_t>(block) - 1u) / static_cast<size_t>(block));
++}
++
++// Computes Y[T, N] = X[T, K] * W[N, K]^T in row-major order via column-major hipBLAS:
++// Y_cm[N, T] = W_cm[K, N]^T * X_cm[K, T]. hipBLAS integer constants: OP_T=112, OP_N=111,
++// R_16BF=14, R_32F=0, COMPUTE_32F=2, GEMM_DEFAULT=160. y_type: 14 (BF16) or 0 (F32).
++bool gemm_bf16_nt(const uint16_t* d_x, const uint16_t* d_w, void* d_y, int y_type,
++                  int T, int N, int K, const char* label, std::string& err) {
++    vision_cuda::shared::HipBlasDyn& dyn = vision_cuda::shared::hipblas_dyn();
++    const float one = 1.0f;
++    const float zero = 0.0f;
++    const int st = dyn.gemm(dyn.handle, 112, 111, N, T, K, &one, d_w, 14, K, d_x, 14, K,
++                            &zero, d_y, y_type, N, 2, 160);
++    if (st != 0) {
++        err = blas_err_str(label, st);
++        return false;
++    }
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        err = hip_err_str(label, e);
++        return false;
++    }
++    return true;
++}
++
++bool upload_f32_async(DeviceBuf<float>& dst, const float* src, size_t n,
++                      cudaStream_t stream, const char* label, std::string& err) {
++    if (!dst.alloc(n, label, err)) return false;
++    if (n == 0) return true;
++    const cudaError_t e = cudaMemcpyAsync(dst.ptr, src, n * sizeof(float),
++                                          cudaMemcpyHostToDevice, stream);
++    if (e != cudaSuccess) {
++        err = hip_err_str(label, e);
++        return false;
++    }
++    return true;
++}
++
++bool download_f32(std::vector<float>& dst, const float* d_src, size_t n,
++                  cudaStream_t stream, const char* label, std::string& err) {
++    dst.resize(n);
++    if (n == 0) return true;
++    cudaError_t e = cudaMemcpyAsync(dst.data(), d_src, n * sizeof(float),
++                                    cudaMemcpyDeviceToHost, stream);
++    if (e != cudaSuccess) {
++        err = hip_err_str(label, e);
++        return false;
++    }
++    e = cudaStreamSynchronize(stream);
++    if (e != cudaSuccess) {
++        err = hip_err_str(label, e);
++        return false;
++    }
++    return true;
++}
++
++bool upload_vecs_buffer(const ModelView& model, DeviceBuf<float>& d_vecs,
++                        size_t vec_stride, cudaStream_t stream, std::string& err) {
++    const int H = model.n_embd;
++    const int I = model.n_ff;
++    const int L = model.n_layers;
++    PinnedBuf<float> h_vecs;
++    if (!h_vecs.alloc(static_cast<size_t>(L) * vec_stride, "h_vecs", err) ||
++        !d_vecs.alloc(static_cast<size_t>(L) * vec_stride, "d_vecs", err)) {
++        return false;
++    }
++    for (int l = 0; l < L; ++l) {
++        const LayerView& lv = model.layers[l];
++        float* dst = h_vecs.ptr + static_cast<size_t>(l) * vec_stride;
++        std::memcpy(dst + 0 * H, lv.ln1_w, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 1 * H, lv.ln1_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 2 * H, lv.ln2_w, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 3 * H, lv.ln2_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 4 * H, lv.q_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 5 * H, lv.k_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 6 * H, lv.v_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 7 * H, lv.out_b, static_cast<size_t>(H) * sizeof(float));
++        std::memcpy(dst + 8 * H, lv.ffn_up_b, static_cast<size_t>(I) * sizeof(float));
++        std::memcpy(dst + 8 * H + I, lv.ffn_down_b, static_cast<size_t>(H) * sizeof(float));
++    }
++    const cudaError_t e = cudaMemcpyAsync(
++        d_vecs.ptr, h_vecs.ptr,
++        static_cast<size_t>(L) * vec_stride * sizeof(float),
++        cudaMemcpyHostToDevice, stream);
++    if (e != cudaSuccess) {
++        err = hip_err_str("d_vecs upload", e);
++        return false;
++    }
++    const cudaError_t se = cudaStreamSynchronize(stream);
++    if (se != cudaSuccess) {
++        err = hip_err_str("d_vecs sync", se);
++        return false;
++    }
++    return true;
++}
++
++bool upload_projector_bf16(const ModelView& model,
++                           DeviceBuf<uint16_t>& d_mm0,
++                           DeviceBuf<uint16_t>& d_mm1,
++                           DeviceBuf<uint16_t>& d_mm2,
++                           std::string& err) {
++    const size_t mm0_elems = static_cast<size_t>(model.mm0.n_in) * static_cast<size_t>(model.mm0.n_out);
++    const size_t mm1_elems = static_cast<size_t>(model.mm1.n_in) * static_cast<size_t>(model.mm1.n_out);
++    const size_t mm2_elems = static_cast<size_t>(model.mm2.n_in) * static_cast<size_t>(model.mm2.n_out);
++    std::vector<uint16_t> h_mm0(mm0_elems), h_mm1(mm1_elems), h_mm2(mm2_elems);
++    if (!stage_tensor_bf16(model.mm0, h_mm0.data(), "mm.0.weight", err) ||
++        !stage_tensor_bf16(model.mm1, h_mm1.data(), "mm.1.weight", err) ||
++        !stage_tensor_bf16(model.mm2, h_mm2.data(), "mm.2.weight", err)) {
++        return false;
++    }
++    if (!d_mm0.alloc(mm0_elems, "d_mm0", err) ||
++        !d_mm1.alloc(mm1_elems, "d_mm1", err) ||
++        !d_mm2.alloc(mm2_elems, "d_mm2", err)) {
++        return false;
++    }
++    cudaError_t e = cudaMemcpy(d_mm0.ptr, h_mm0.data(), mm0_elems * sizeof(uint16_t),
++                               cudaMemcpyHostToDevice);
++    if (e != cudaSuccess) { err = hip_err_str("mm0 H2D", e); return false; }
++    e = cudaMemcpy(d_mm1.ptr, h_mm1.data(), mm1_elems * sizeof(uint16_t),
++                   cudaMemcpyHostToDevice);
++    if (e != cudaSuccess) { err = hip_err_str("mm1 H2D", e); return false; }
++    e = cudaMemcpy(d_mm2.ptr, h_mm2.data(), mm2_elems * sizeof(uint16_t),
++                   cudaMemcpyHostToDevice);
++    if (e != cudaSuccess) { err = hip_err_str("mm2 H2D", e); return false; }
++    return true;
++}
++
++} // namespace
++// Stream2Slot-only entry point. Declared in glimmer_vision.hpp under
++// STRATA_GLIMMER_HIP. Declines Resident/Off and any decline/error path returns
++// false so glimmer_vision.cpp falls through to the hip_fast layer loop (Phase 1).
++bool hip_vision_encode(const ModelView& model, const float* patch_plus_pos_f32,
++                       int grid_w, int grid_h, VisionGpuMode mode, bool capture_trace,
++                       CudaVisionStatePtr& state, GpuResult& out, std::string& err) {
++    (void)state;  // Stream2Slot-only on HIP; persistent Resident state is never used.
++    if (mode == VisionGpuMode::Off) {
++        err = "glimmer_vision_hip: called with VisionGpuMode::Off";
++        return false;
++    }
++    if (mode == VisionGpuMode::Resident) {
++        err = "glimmer_vision_hip: Resident mode is not supported on HIP (Stream2Slot only; "
++              "full-tower persistent upload does not fit at high ctx)";
++        return false;
++    }
++    if (!patch_plus_pos_f32 || !model.layers || model.n_layers <= 0 ||
++        model.n_embd <= 0 || model.n_ff <= 0 || model.n_head <= 0 ||
++        model.merge_size <= 0 || model.proj_dim <= 0 || grid_w <= 0 || grid_h <= 0) {
++        err = "glimmer_vision_hip: invalid model or input geometry";
++        return false;
++    }
++    const int H = model.n_embd;
++    const int I = model.n_ff;
++    const int L = model.n_layers;
++    const int n_head = model.n_head;
++    if ((H % n_head) != 0 || ((H / n_head) % 4) != 0) {
++        err = "glimmer_vision_hip: invalid head geometry";
++        return false;
++    }
++    const int head_dim = H / n_head;
++    const int M = model.merge_size;
++    if ((grid_w % M) != 0 || (grid_h % M) != 0) {
++        err = "glimmer_vision_hip: grid dimensions must be divisible by merge_size";
++        return false;
++    }
++    const int T = grid_w * grid_h;
++    const int nx = grid_w / M;
++    const int ny = grid_h / M;
++    const int n_tok = nx * ny;
++    const int merged_dim = M * M * H;
++
++    if (model.mm0.n_in != merged_dim ||
++        model.mm1.n_in != model.mm0.n_out ||
++        model.mm2.n_in != model.mm1.n_out ||
++        model.mm2.n_out != model.proj_dim) {
++        err = "glimmer_vision_hip: projector shape mismatch";
++        return false;
++    }
++
++    for (int l = 0; l < L; ++l) {
++        const LayerView& lv = model.layers[l];
++        if (!validate_weight_type(lv.q_w, "attn_q.weight", err) ||
++            !validate_weight_type(lv.k_w, "attn_k.weight", err) ||
++            !validate_weight_type(lv.v_w, "attn_v.weight", err) ||
++            !validate_weight_type(lv.out_w, "attn_out.weight", err) ||
++            !validate_weight_type(lv.ffn_up_w, "ffn_up.weight", err) ||
++            !validate_weight_type(lv.ffn_down_w, "ffn_down.weight", err)) {
++            return false;
++        }
++    }
++    if (!validate_weight_type(model.mm0, "mm.0.weight", err) ||
++        !validate_weight_type(model.mm1, "mm.1.weight", err) ||
++        !validate_weight_type(model.mm2, "mm.2.weight", err)) {
++        return false;
++    }
++
++    // Compute-capability / architecture gate (AMD-aware): accept sm_80+ OR any
++    // AMD RDNA2/3/3.5/4 part (hipBLAS BF16 is verified on gfx1100).
++    int cur_dev = 0;
++    {
++        const cudaError_t e = cudaGetDevice(&cur_dev);
++        if (e != cudaSuccess) { err = hip_err_str("cudaGetDevice", e); return false; }
++        int cc_major = 0;
++        const cudaError_t ae = cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev);
++        if (ae != cudaSuccess) { err = hip_err_str("cudaDeviceGetAttribute", ae); return false; }
++        bool arch_ok = (cc_major >= 8);
++        if (!arch_ok) {
++            hipDeviceProp_t prop{};
++            if (cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess) {
++                const char* gcn = prop.gcnArchName;
++                arch_ok = hip_compat::gcn_is_rdna2(gcn) || hip_compat::gcn_is_rdna3(gcn) ||
++                          hip_compat::gcn_is_rdna35(gcn) || hip_compat::gcn_is_rdna4(gcn);
++            }
++        }
++        if (!arch_ok) {
++            err = "glimmer_vision_hip: stream-2slot requires compute capability >= 8.0 or an AMD "
++                  "RDNA2/3/3.5/4 GPU (hipBLAS BF16 verified on gfx1100); got sm_" + std::to_string(cc_major) + "x";
++            return false;
++        }
++    }
++
++    // Dynamic hipBLAS requirement (no compile-time BLAS, no STRATA_GLIMMER_HIP_NEED_BLAS).
++    vision_cuda::shared::HipBlasDyn& dyn = vision_cuda::shared::hipblas_dyn();
++    dyn.load();
++    if (!dyn.ok || dyn.set_stream == nullptr || dyn.gemm_sb == nullptr) {
++        err = "glimmer_vision_hip: stream-2slot requires hipBLAS (hipblasGemmEx + "
++              "hipblasGemmStridedBatchedEx + hipblasSetStream); none resolved";
++        return false;
++    }
++    if (!dyn.ensure_handle()) {
++        err = "glimmer_vision_hip: hipblasCreate failed";
++        return false;
++    }
++
++    const auto t_start = std::chrono::steady_clock::now();
++    const LayerOffsets loff = compute_layer_offsets(H, I);
++    const size_t layer_bytes = loff.total_elems * sizeof(uint16_t);
++    const size_t vec_stride = static_cast<size_t>(H) * 9u + static_cast<size_t>(I);
++    const size_t th_elems = static_cast<size_t>(T) * static_cast<size_t>(H);
++    const size_t ti_elems = static_cast<size_t>(T) * static_cast<size_t>(I);
++    const int q_chunk = std::min(T, 256);
++
++    // Preflight VRAM check (respects GLIMMER_VISION_RESERVE_MIB via stream_reserve_bytes()
++    // and STRATA_WDDM_BUDGET=0 via query_free_vram()). Decline cleanly if the loop-phase
++    // transient footprint + reserve does not fit, so the caller falls back to hip_fast.
++    {
++        const size_t need_bytes =
++            th_elems * sizeof(float) +                                    // d_x (f32)
++            10 * th_elems * sizeof(uint16_t) +                            // 10 BF16 T*H activation bufs
++            ti_elems * sizeof(uint16_t) +                                 // d_ffn
++            2 * static_cast<size_t>(n_head) * static_cast<size_t>(q_chunk) * static_cast<size_t>(T) * sizeof(float) +
++            2 * layer_bytes +                                             // d_slot[0..1]
++            static_cast<size_t>(L) * vec_stride * sizeof(float) + 4 * H * sizeof(float);  // d_vecs + LN
++        const size_t free_b = vision_cuda::shared::query_free_vram();
++        const size_t reserve = vision_cuda::shared::stream_reserve_bytes();
++        if (free_b < need_bytes + reserve) {
++            err = "glimmer_vision_hip: stream-2slot preflight: need ~" + std::to_string(need_bytes >> 20) +
++                  " MiB + " + std::to_string(reserve >> 20) + " MiB reserve, free ~" +
++                  std::to_string(free_b >> 20) + " MiB";
++            return false;
++        }
++    }
++
++    CudaStream local_compute_stream;
++    CudaStream copy_stream;
++    if (!local_compute_stream.create("compute_stream", err) ||
++        !copy_stream.create("copy_stream", err)) {
++        return false;
++    }
++    const cudaStream_t compute_s = local_compute_stream.s;
++    // RAII ordering: blas_guard is declared AFTER the streams and BEFORE every
++    // DeviceBuf/PinnedBuf/CudaEvent; StreamSyncGuard is declared last. Destruction
++    // therefore runs strictly: sync(compute_s, copy_stream) -> free buffers/events ->
++    // restore handle stream -> destroy streams.
++    BlasStreamGuard blas_guard(dyn, compute_s);
++
++    DeviceBuf<float> local_pre_w, local_pre_b, local_post_w, local_post_b, local_vecs;
++    DeviceBuf<uint16_t> local_mm0, local_mm1, local_mm2;
++
++    if (!upload_f32_async(local_pre_w, model.pre_ln_w, static_cast<size_t>(H), compute_s, "d_pre_w", err) ||
++        !upload_f32_async(local_pre_b, model.pre_ln_b, static_cast<size_t>(H), compute_s, "d_pre_b", err) ||
++        !upload_f32_async(local_post_w, model.post_ln_w, static_cast<size_t>(H), compute_s, "d_post_w", err) ||
++        !upload_f32_async(local_post_b, model.post_ln_b, static_cast<size_t>(H), compute_s, "d_post_b", err) ||
++        !upload_vecs_buffer(model, local_vecs, vec_stride, compute_s, err)) {
++        return false;
++    }
++    const float* pre_w_ptr = local_pre_w.ptr;
++    const float* pre_b_ptr = local_pre_b.ptr;
++    const float* post_w_ptr = local_post_w.ptr;
++    const float* post_b_ptr = local_post_b.ptr;
++    const float* vecs_ptr = local_vecs.ptr;
++
++    DeviceBuf<float> d_x, d_s_chunk;
++    DeviceBuf<uint16_t> d_norm, d_q, d_k, d_v, d_q_bh, d_k_bh, d_v_bh;
++    DeviceBuf<uint16_t> d_attn_bh, d_attn_th, d_branch, d_ffn, d_p_chunk;
++    DeviceBuf<uint16_t> d_merged_bf16, d_h0, d_h1;
++    DeviceBuf<float> d_merged_f32, d_proj;
++    DeviceBuf<uint16_t> d_slot[2];
++    PinnedBuf<uint16_t> h_stage[2];
++    CudaEvent copied_ev[2];
++    CudaEvent done_ev[2];
++    bool stage_in_flight[2] = {false, false};
++    bool slot_used[2] = {false, false};
++
++    // Ensure streams finish before any transient buffer is freed, even on early return.
++    struct StreamSyncGuard {
++        cudaStream_t s1;
++        cudaStream_t s2;
++        ~StreamSyncGuard() {
++            if (s1) (void)cudaStreamSynchronize(s1);
++            if (s2) (void)cudaStreamSynchronize(s2);
++        }
++    } sync_guard{compute_s, copy_stream.s};
++
++    if (!upload_f32_async(d_x, patch_plus_pos_f32, th_elems, compute_s, "d_x", err) ||
++        !d_norm.alloc(th_elems, "d_norm", err) ||
++        !d_q.alloc(th_elems, "d_q", err) ||
++        !d_k.alloc(th_elems, "d_k", err) ||
++        !d_v.alloc(th_elems, "d_v", err) ||
++        !d_q_bh.alloc(th_elems, "d_q_bh", err) ||
++        !d_k_bh.alloc(th_elems, "d_k_bh", err) ||
++        !d_v_bh.alloc(th_elems, "d_v_bh", err) ||
++        !d_attn_bh.alloc(th_elems, "d_attn_bh", err) ||
++        !d_attn_th.alloc(th_elems, "d_attn_th", err) ||
++        !d_branch.alloc(th_elems, "d_branch", err) ||
++        !d_ffn.alloc(ti_elems, "d_ffn", err) ||
++        !d_s_chunk.alloc(static_cast<size_t>(n_head) * static_cast<size_t>(q_chunk) * static_cast<size_t>(T),
++                         "d_s_chunk", err) ||
++        !d_p_chunk.alloc(static_cast<size_t>(n_head) * static_cast<size_t>(q_chunk) * static_cast<size_t>(T),
++                         "d_p_chunk", err)) {
++        return false;
++    }
++
++    // Pre-LN in place on d_x
++    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
++        d_x.ptr, pre_w_ptr, pre_b_ptr, nullptr, d_x.ptr, H, model.eps);
++    {
++        const cudaError_t e = cudaGetLastError();
++        if (e != cudaSuccess) { err = hip_err_str("pre_ln", e); return false; }
++    }
++
++    // 2-slot double-buffered weight streaming setup
++    if (!d_slot[0].alloc(loff.total_elems, "d_slot0", err) ||
++        !d_slot[1].alloc(loff.total_elems, "d_slot1", err) ||
++        !h_stage[0].alloc(loff.total_elems, "h_stage0", err) ||
++        !h_stage[1].alloc(loff.total_elems, "h_stage1", err) ||
++        !copied_ev[0].create("copied_ev0", err) ||
++        !copied_ev[1].create("copied_ev1", err) ||
++        !done_ev[0].create("done_ev0", err) ||
++        !done_ev[1].create("done_ev1", err)) {
++        return false;
++    }
++    if (!stage_layer_bf16(model.layers[0], loff, h_stage[0].ptr, err)) return false;
++    cudaError_t e = cudaMemcpyAsync(d_slot[0].ptr, h_stage[0].ptr, layer_bytes,
++                                    cudaMemcpyHostToDevice, copy_stream.s);
++    if (e != cudaSuccess) { err = hip_err_str("layer0 H2D", e); return false; }
++    e = cudaEventRecord(copied_ev[0].ev, copy_stream.s);
++    if (e != cudaSuccess) { err = hip_err_str("record copied_ev0", e); return false; }
++    stage_in_flight[0] = true;
++
++    const int mid_layer = L / 2;
++    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
++    const float one = 1.0f;
++    const float zero = 0.0f;
++    const int qtr_d = (head_dim >> 1) >> 1;
++    const size_t total_rope_pairs = static_cast<size_t>(T) * static_cast<size_t>(n_head) *
++                                    static_cast<size_t>(qtr_d);
++
++    for (int l = 0; l < L; ++l) {
++        const uint16_t* lw_base = nullptr;
++        const int cur = l & 1;
++        {
++            const int nxt = cur ^ 1;
++            if (l + 1 < L) {
++                if (stage_in_flight[nxt]) {
++                    const cudaError_t e2 = cudaEventSynchronize(copied_ev[nxt].ev);
++                    if (e2 != cudaSuccess) { err = hip_err_str("wait h_stage", e2); return false; }
++                }
++                if (!stage_layer_bf16(model.layers[l + 1], loff, h_stage[nxt].ptr, err)) {
++                    return false;
++                }
++                if (slot_used[nxt]) {
++                    const cudaError_t e2 = cudaStreamWaitEvent(copy_stream.s, done_ev[nxt].ev, 0);
++                    if (e2 != cudaSuccess) { err = hip_err_str("copy wait done_ev", e2); return false; }
++                }
++                cudaError_t e2 = cudaMemcpyAsync(d_slot[nxt].ptr, h_stage[nxt].ptr, layer_bytes,
++                                                cudaMemcpyHostToDevice, copy_stream.s);
++                if (e2 != cudaSuccess) { err = hip_err_str("layer H2D", e2); return false; }
++                e2 = cudaEventRecord(copied_ev[nxt].ev, copy_stream.s);
++                if (e2 != cudaSuccess) { err = hip_err_str("record copied_ev", e2); return false; }
++                stage_in_flight[nxt] = true;
++            }
++            const cudaError_t e2 = cudaStreamWaitEvent(compute_s, copied_ev[cur].ev, 0);
++            if (e2 != cudaSuccess) { err = hip_err_str("compute wait copied_ev", e2); return false; }
++            lw_base = d_slot[cur].ptr;
++        }
++
++        const float* lv_vec = vecs_ptr + static_cast<size_t>(l) * vec_stride;
++        const float* d_ln1_w = lv_vec + 0 * H;
++        const float* d_ln1_b = lv_vec + 1 * H;
++        const float* d_ln2_w = lv_vec + 2 * H;
++        const float* d_ln2_b = lv_vec + 3 * H;
++        const float* d_q_b = lv_vec + 4 * H;
++        const float* d_k_b = lv_vec + 5 * H;
++        const float* d_v_b = lv_vec + 6 * H;
++        const float* d_out_b = lv_vec + 7 * H;
++        const float* d_up_b = lv_vec + 8 * H;
++        const float* d_down_b = lv_vec + 8 * H + I;
++
++        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
++            d_x.ptr, d_ln1_w, d_ln1_b, d_norm.ptr, nullptr, H, model.eps);
++
++        if (!gemm_bf16_nt(d_norm.ptr, lw_base + loff.q, d_q.ptr, 14, T, H, H, "q_proj", err) ||
++            !gemm_bf16_nt(d_norm.ptr, lw_base + loff.k, d_k.ptr, 14, T, H, H, "k_proj", err) ||
++            !gemm_bf16_nt(d_norm.ptr, lw_base + loff.v, d_v.ptr, 14, T, H, H, "v_proj", err)) {
++            return false;
++        }
++
++        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
++            d_q.ptr, d_q_b, d_q_bh.ptr, T, grid_w, n_head, head_dim);
++        k_bias_rope2d_transpose_bf16<<<grid_for(total_rope_pairs), 256, 0, compute_s>>>(
++            d_k.ptr, d_k_b, d_k_bh.ptr, T, grid_w, n_head, head_dim);
++        k_bias_transpose_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
++            d_v.ptr, d_v_b, d_v_bh.ptr, T, n_head, head_dim);
++
++        const long long stride_qkv = static_cast<long long>(T) * static_cast<long long>(head_dim);
++        for (int qb = 0; qb < T; qb += q_chunk) {
++            const int qt = std::min(q_chunk, T - qb);
++            const long long stride_s = static_cast<long long>(T) * static_cast<long long>(qt);
++            int st = dyn.gemm_sb(dyn.handle, 112, 111, T, qt, head_dim, &attn_scale,
++                d_k_bh.ptr, 14, head_dim, stride_qkv,
++                d_q_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
++                14, head_dim, stride_qkv,
++                &zero, d_s_chunk.ptr, 0, T, stride_s,
++                n_head, 2, 160);
++            if (st != 0) { err = blas_err_str("attn_qk", st); return false; }
++            k_softmax_f32_to_bf16<<<static_cast<unsigned>(n_head * qt), 256, 0, compute_s>>>(
++                d_s_chunk.ptr, d_p_chunk.ptr, T);
++            st = dyn.gemm_sb(dyn.handle, 111, 111, head_dim, qt, T, &one,
++                d_v_bh.ptr, 14, head_dim, stride_qkv,
++                d_p_chunk.ptr, 14, T, stride_s,
++                &zero, d_attn_bh.ptr + static_cast<size_t>(qb) * static_cast<size_t>(head_dim),
++                14, head_dim, stride_qkv,
++                n_head, 2, 160);
++            if (st != 0) { err = blas_err_str("attn_pv", st); return false; }
++        }
++
++        k_transpose_bh_to_th_bf16<<<grid_for(th_elems), 256, 0, compute_s>>>(
++            d_attn_bh.ptr, d_attn_th.ptr, T, n_head, head_dim);
++        if (!gemm_bf16_nt(d_attn_th.ptr, lw_base + loff.out, d_branch.ptr, 14, T, H, H, "out_proj", err)) {
++            return false;
++        }
++        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_s>>>(
++            d_x.ptr, d_branch.ptr, d_out_b, T, H);
++
++        k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
++            d_x.ptr, d_ln2_w, d_ln2_b, d_norm.ptr, nullptr, H, model.eps);
++        if (!gemm_bf16_nt(d_norm.ptr, lw_base + loff.up, d_ffn.ptr, 14, T, I, H, "ffn_up", err)) {
++            return false;
++        }
++        k_add_bias_gelu_bf16<<<grid_for(ti_elems), 256, 0, compute_s>>>(
++            d_ffn.ptr, d_up_b, T, I);
++        if (!gemm_bf16_nt(d_ffn.ptr, lw_base + loff.down, d_branch.ptr, 14, T, H, I, "ffn_down", err)) {
++            return false;
++        }
++        k_add_bias_residual_f32<<<grid_for(th_elems), 256, 0, compute_s>>>(
++            d_x.ptr, d_branch.ptr, d_down_b, T, H);
++
++        {
++            const cudaError_t e2 = cudaEventRecord(done_ev[cur].ev, compute_s);
++            if (e2 != cudaSuccess) { err = hip_err_str("record done_ev", e2); return false; }
++            slot_used[cur] = true;
++        }
++
++        if (capture_trace) {
++            if (l == 0 && !download_f32(out.layer0_out, d_x.ptr, th_elems, compute_s, "trace_layer0", err)) {
++                return false;
++            }
++            if (l == mid_layer && !download_f32(out.mid_out, d_x.ptr, th_elems, compute_s, "trace_mid", err)) {
++                return false;
++            }
++        }
++    }
++
++    // Post-LN in place on d_x
++    k_layer_norm_f32<<<static_cast<unsigned>(T), 256, 0, compute_s>>>(
++        d_x.ptr, post_w_ptr, post_b_ptr, nullptr, d_x.ptr, H, model.eps);
++    if (capture_trace && !download_f32(out.final_out, d_x.ptr, th_elems, compute_s, "trace_final", err)) {
++        return false;
++    }
++
++    // 2x2 pixel-shuffle merge (reads d_x, writes d_merged_bf16)
++    const size_t merged_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(merged_dim);
++    if (!d_merged_bf16.alloc(merged_elems, "d_merged_bf16", err)) return false;
++    if (capture_trace && !d_merged_f32.alloc(merged_elems, "d_merged_f32", err)) return false;
++    k_pixel_shuffle_f32_to_bf16<<<grid_for(merged_elems), 256, 0, compute_s>>>(
++        d_x.ptr, d_merged_bf16.ptr, capture_trace ? d_merged_f32.ptr : nullptr, grid_w, grid_h, H, M);
++    if (capture_trace && !download_f32(out.merged_out, d_merged_f32.ptr, merged_elems, compute_s, "trace_merged", err)) {
++        return false;
++    }
++
++    // === LOCKED peak-VRAM release ===
++    // Sync BOTH streams first (never hipFree d_slot / layer scratch while layer kernels
++    // are still in flight on compute_s), then free every dead loop-phase buffer. d_x is
++    // consumed by pixel_shuffle (and the trace_final download) so it goes too. This drops
++    // the 1536x1536 peak from ~641 MiB to ~455 MiB before the projector allocates.
++    {
++        const cudaError_t e1 = cudaStreamSynchronize(copy_stream.s);
++        if (e1 != cudaSuccess) { err = hip_err_str("pre-reset copy_stream sync", e1); return false; }
++        const cudaError_t e2 = cudaStreamSynchronize(compute_s);
++        if (e2 != cudaSuccess) { err = hip_err_str("pre-reset compute_stream sync", e2); return false; }
++
++        d_x.reset();
++        d_slot[0].reset(); d_slot[1].reset();
++        h_stage[0].reset(); h_stage[1].reset();
++        d_norm.reset(); d_q.reset(); d_k.reset(); d_v.reset();
++        d_q_bh.reset(); d_k_bh.reset(); d_v_bh.reset();
++        d_attn_bh.reset(); d_attn_th.reset(); d_branch.reset();
++        d_ffn.reset(); d_s_chunk.reset(); d_p_chunk.reset();
++    }
++
++    // Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2 (FP32) -> perception_emb_norm (RMSNorm eps=1e-5)
++    const size_t h0_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm0.n_out);
++    const size_t h1_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.mm1.n_out);
++    const size_t proj_elems = static_cast<size_t>(n_tok) * static_cast<size_t>(model.proj_dim);
++    if (!upload_projector_bf16(model, local_mm0, local_mm1, local_mm2, err)) {
++        return false;
++    }
++    const uint16_t* mm0_ptr = local_mm0.ptr;
++    const uint16_t* mm1_ptr = local_mm1.ptr;
++    const uint16_t* mm2_ptr = local_mm2.ptr;
++    if (!d_h0.alloc(h0_elems, "d_h0", err) ||
++        !d_h1.alloc(h1_elems, "d_h1", err) ||
++        !d_proj.alloc(proj_elems, "d_proj", err)) {
++        return false;
++    }
++    if (!gemm_bf16_nt(d_merged_bf16.ptr, mm0_ptr, d_h0.ptr, 14, n_tok, model.mm0.n_out, model.mm0.n_in, "mm0", err)) {
++        return false;
++    }
++    k_gelu_bf16<<<grid_for(h0_elems), 256, 0, compute_s>>>(d_h0.ptr, h0_elems);
++    if (!gemm_bf16_nt(d_h0.ptr, mm1_ptr, d_h1.ptr, 14, n_tok, model.mm1.n_out, model.mm1.n_in, "mm1", err)) {
++        return false;
++    }
++    k_gelu_bf16<<<grid_for(h1_elems), 256, 0, compute_s>>>(d_h1.ptr, h1_elems);
++    if (!gemm_bf16_nt(d_h1.ptr, mm2_ptr, d_proj.ptr, 0, n_tok, model.mm2.n_out, model.mm2.n_in, "mm2", err)) {
++        return false;
++    }
++    constexpr float kPerceptionEmbNormEps = 1e-5f;
++    k_rms_norm_no_weight_f32<<<static_cast<unsigned>(n_tok), 256, 0, compute_s>>>(
++        d_proj.ptr, model.mm2.n_out, kPerceptionEmbNormEps);
++    {
++        const cudaError_t e = cudaGetLastError();
++        if (e != cudaSuccess) { err = hip_err_str("post-projector kernels", e); return false; }
++    }
++
++    if (!download_f32(out.proj_out, d_proj.ptr, proj_elems, compute_s, "proj_out D2H", err)) {
++        return false;
++    }
++    {
++        const cudaError_t e = cudaStreamSynchronize(copy_stream.s);
++        if (e != cudaSuccess) { err = hip_err_str("copy_stream sync", e); return false; }
++    }
++
++    const auto t_end = std::chrono::steady_clock::now();
++    const double total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
++    std::fprintf(stderr,
++                 "[glimmer] vision_gpu (stream-2slot): grid=%dx%d tokens=%d layers=%d total=%.2f ms (transient_layer_buf=%.1f MiB, persistent=0.0 MiB)\n",
++                 grid_w, grid_h, n_tok, L, total_ms,
++                 2.0 * static_cast<double>(layer_bytes) / (1024.0 * 1024.0));
++    return true;
++}
++
++} // namespace strata::glimmer::vision_detail
+diff --git a/engine/src/glimmer/metal/glimmer_metal_engine.mm b/engine/src/glimmer/metal/glimmer_metal_engine.mm
+index 1b997971a..6487b1d12 100644
+--- a/engine/src/glimmer/metal/glimmer_metal_engine.mm
++++ b/engine/src/glimmer/metal/glimmer_metal_engine.mm
+@@ -2461,6 +2461,7 @@ const GlimmerConfig& GlimmerEngine::config() const { return impl_->cfg; }
+ const DFlashConfig& GlimmerEngine::draft_config() const { return impl_->df_cfg; }
+ const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_info; }
+ size_t GlimmerEngine::device_bytes(int dev) const { return (dev == 0) ? impl_->ctx.total_allocated_bytes() : 0u; }
++size_t GlimmerEngine::free_vram_mib() const { return 0; }
+ int GlimmerEngine::batch_slots() const { return impl_->n_batch_slots; }
+ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
+diff --git a/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp b/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
+index 0dab4b083..cd27e4eea 100644
+--- a/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
++++ b/engine/src/glimmer/sycl/glimmer_sycl_engine.dp.cpp
+@@ -2965,6 +2965,7 @@ const EngineRuntimeInfo& GlimmerEngine::runtime_info() const { return impl_->rt_
+ size_t GlimmerEngine::device_bytes(int dev) const {
+     return impl_->model.vram_bytes[dev] + impl_->ws[dev].alloc_bytes;
+ }
++size_t GlimmerEngine::free_vram_mib() const { return 0; }
+ int GlimmerEngine::batch_slots() const { return impl_->parallel_slots; }
+ bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
+ const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }

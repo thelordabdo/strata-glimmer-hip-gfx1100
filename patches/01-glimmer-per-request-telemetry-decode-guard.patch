@@ -1,0 +1,28 @@
+diff --git a/engine/src/glimmer/glimmer_main.cpp b/engine/src/glimmer/glimmer_main.cpp
+index 383e6210c..2a9d00c5c 100644
+--- a/engine/src/glimmer/glimmer_main.cpp
++++ b/engine/src/glimmer/glimmer_main.cpp
+@@ -1021,6 +1021,23 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
+             const double decode_ms = stats.decode_s * 1000.0;
+             emit_done8(produced, reported_prompt_tokens, prompt_ms, decode_ms, finish,
+                        stats.drafts_accepted, stats.drafts_offered, final_cached);
++            // Per-request speed log (stderr only; --serve-stdio framing stays on
++            // stdout). GLIMMER_LOG_REQ defaults to ON; =0 disables it.
++            if (const char* log_req = std::getenv("GLIMMER_LOG_REQ");
++                !log_req || std::atoi(log_req) != 0) {
++                const int new_tokens = std::max(0, static_cast<int>(reported_prompt_tokens) - final_cached);
++                const double prefill_tps = (prompt_ms > 0.0) ? (new_tokens * 1000.0 / prompt_ms) : 0.0;
++                const double decode_tps = (decode_ms > 0.0) ? (static_cast<double>(produced) * 1000.0 / decode_ms) : 0.0;
++                const double draft_pct = (stats.drafts_offered > 0)
++                                             ? (100.0 * stats.drafts_accepted / stats.drafts_offered) : 0.0;
++                std::fprintf(stderr,
++                             "[glimmer] req: ctx=%d+%d out=%lld prefill=%.1f tok/s (%.1f ms) "
++                             "decode=%.1f tok/s (%.1f ms) draft=%d/%d (%.1f%%) vram_free=%zu MiB\n",
++                             final_cached, new_tokens, produced, prefill_tps, prompt_ms,
++                             decode_tps, decode_ms, stats.drafts_accepted, stats.drafts_offered,
++                             draft_pct, engine.free_vram_mib());
++                std::fflush(stderr);
++            }
+         } catch (const CudaError&) {
+             throw;
+         } catch (const std::exception& e) {
