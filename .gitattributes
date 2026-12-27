@@ -1,0 +1,3 @@
+# Patches must stay pure LF on every platform - a CRLF-mangled .patch fails
+# `git apply` on Windows clones (core.autocrlf). Enforced per file class.
+*.patch text eol=lf

@@ -229,3 +229,7 @@ contributors. Respect Strata's license and its `CONTRIBUTING.md` / `AGENTS.md` r
 (area-prefixed titles, the verbatim PR template, Draft status for backends not built
 here, cleanroom checks) when submitting upstream. All benchmarks and numbers in this
 bundle were produced by the author on the hardware described above.
+
+## Third-party licenses
+
+The unmodified bundled components' upstream notices (Strata, ROCm/LLVM/HIP, hipBLAS, rocBLAS, hipBLASLt, rocSOLAR, VC runtime, Zstandard) ship in [`THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES/) and in the release zip's `licenses/` folder.
